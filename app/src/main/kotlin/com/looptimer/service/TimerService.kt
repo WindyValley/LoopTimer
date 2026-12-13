@@ -5,6 +5,8 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
 import com.looptimer.data.PresetsRepository
@@ -15,6 +17,7 @@ import com.looptimer.domain.TimerState
 import com.looptimer.util.Logger
 import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -41,7 +44,7 @@ import kotlinx.coroutines.launch
  */
 class TimerService : Service() {
 
-    private val serviceScope = CoroutineScope(SupervisorJob())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var controller: TimerController
     private lateinit var alarm: AlarmController
     private lateinit var stateStore: TimerStateStore
@@ -67,16 +70,25 @@ class TimerService : Service() {
             // even before the activity binds.
             initialConfig = PresetsRepository.getInstance(applicationContext).currentConfig()
         )
-        restoreRunInProgress()
         binder.attach(controller)
 
+        // Order matters. The events SharedFlow has no replay, so its collector must be
+        // subscribed before restore() runs: an overdue deadline restored from the snapshot emits
+        // StartAlarm/PhaseEnded immediately. The state collector, however, must start only AFTER
+        // restore(): its initial emission is the controller's pre-restore IDLE state, whose
+        // persistence would otherwise clear the very snapshot we are about to read.
         observerJob = serviceScope.launch {
+            // Subscribed synchronously (Main.immediate) before restore so a deadline advanced
+            // during restore cannot drop its StartAlarm/PhaseEnded event.
+            launch { controller.events.collect(::onEvent) }
+            restoreRunInProgress()
+            // Started after restore so its initial pre-restore IDLE emission cannot persist over
+            // (and clear) the snapshot before restore reads it.
             launch {
                 combine(controller.state, controller.deadlineElapsedMs) { state, deadline ->
                     state to deadline
                 }.collect { (state, deadline) -> onStateChanged(state, deadline) }
             }
-            launch { controller.events.collect(::onEvent) }
         }
     }
 
@@ -126,8 +138,17 @@ class TimerService : Service() {
             ACTION_RESTART -> controller.restart()
             ACTION_STOP_ALARM -> controller.stopAlarm()
             ACTION_REFRESH -> controller.refresh()
-            // Delivered by AlarmManager at a phase boundary.
-            ACTION_DEADLINE_REACHED -> controller.onDeadlineReached()
+            // Delivered straight from AlarmManager via getForegroundService. After a process
+            // kill the exact-alarm exemption lets the system launch this FGS from the background;
+            // we must call startForeground promptly. The type is chosen up front from whether the
+            // boundary actually rings (a ringing boundary needs mediaPlayback immediately - a
+            // shortService cannot be re-typed later and would time out a long/forever alarm).
+            ACTION_DEADLINE_REACHED -> {
+                promoteForDeadlineDispatch(controller.config.value.alarm.isEnabled)
+                controller.onDeadlineReached()
+                // A silent boundary (or a spurious early wake) owes no foreground slot.
+                if (!controller.alarmRinging.value) leaveForeground()
+            }
             ACTION_SHUTDOWN -> {
                 controller.reset()
                 stopSelf()
@@ -256,7 +277,17 @@ class TimerService : Service() {
         val state = controller.state.value
         val notification = notifier.ongoing(state, controller.deadlineElapsedMs.value)
         try {
-            startForeground(TimerNotifications.ID_ONGOING, notification)
+            // mediaPlayback is claimed only while actually audible. A cold-started deadline that
+            // rings is already promoted with this type; this path covers the process-alive case.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    TimerNotifications.ID_ONGOING,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                )
+            } else {
+                startForeground(TimerNotifications.ID_ONGOING, notification)
+            }
             isForeground = true
         } catch (e: Exception) {
             // Android 12+ throws ForegroundServiceStartNotAllowedException when started from the
@@ -264,6 +295,51 @@ class TimerService : Service() {
             Logger.w(TAG, "Could not enter foreground; alarm continues without it", e)
             notify(TimerNotifications.ID_ONGOING, notification)
         }
+    }
+
+    /**
+     * Satisfies the getForegroundService contract for a deadline alarm that may have cold-started
+     * the process from the background (allowed by the exact-alarm exemption).
+     *
+     * The type is fixed on this first call because a `shortService` cannot be re-typed later while
+     * in the background: a ringing boundary is promoted straight to `mediaPlayback` (which is what
+     * plays the alarm sound and must outlast the 3-minute short-service cap), while a silent
+     * boundary uses `shortService` and the caller releases it immediately afterwards.
+     */
+    private fun promoteForDeadlineDispatch(rings: Boolean) {
+        if (isForeground) return
+        val state = controller.state.value
+        val notification = notifier.ongoing(state, controller.deadlineElapsedMs.value)
+        val type = if (rings) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        } else {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(TimerNotifications.ID_ONGOING, notification, type)
+            } else {
+                startForeground(TimerNotifications.ID_ONGOING, notification)
+            }
+            isForeground = true
+        } catch (e: Exception) {
+            // Refused by policy: the transition below still runs and posts a plain notification.
+            Logger.w(TAG, "Could not promote for deadline dispatch", e)
+            notify(TimerNotifications.ID_ONGOING, notification)
+        }
+    }
+
+    /**
+     * Safety net for a lingering shortService (Android 14+). A silent deadline releases the
+     * foreground immediately; this only fires if something kept it alive.
+     */
+    override fun onTimeout(startId: Int, foregroundServiceType: Int) {
+        if (foregroundServiceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE != 0 &&
+            !controller.alarmRinging.value
+        ) {
+            stopSelf(startId)
+        }
+        super.onTimeout(startId, foregroundServiceType)
     }
 
     private fun leaveForeground() {

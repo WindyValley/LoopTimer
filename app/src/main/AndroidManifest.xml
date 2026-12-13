@@ -43,7 +43,7 @@
             android:name=".service.TimerService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="mediaPlayback"/>
+            android:foregroundServiceType="mediaPlayback|shortService"/>
     </application>
 
 </manifest>

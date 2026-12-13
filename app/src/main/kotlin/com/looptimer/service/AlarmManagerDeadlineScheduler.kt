@@ -71,11 +71,21 @@ class AlarmManagerDeadlineScheduler(
             true
         }
 
-    /** Delivered to the service when a phase boundary is reached. */
-    private fun firePendingIntent(): PendingIntent = PendingIntent.getService(
+    /**
+     * Delivered straight to [TimerService] as a foreground-service intent when a phase boundary is
+     * reached.
+     *
+     * Uses getForegroundService (not getService, and not a broadcast→service jump): after the
+     * process has been killed, Android 12+ blocks a background service cold-start, but an exact
+     * alarm (setAlarmClock) is an explicit exemption that lets the system launch a foreground
+     * service directly. The service promotes itself within onStartCommand - as mediaPlayback when
+     * the boundary rings, or briefly and then immediately releases when it is silent.
+     */
+    private fun firePendingIntent(): PendingIntent = PendingIntent.getForegroundService(
         context,
         REQUEST_FIRE,
-        Intent(context, TimerService::class.java).setAction(TimerService.ACTION_DEADLINE_REACHED),
+        Intent(context, TimerService::class.java)
+            .setAction(TimerService.ACTION_DEADLINE_REACHED),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
     )
 

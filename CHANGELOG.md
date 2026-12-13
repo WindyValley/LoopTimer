@@ -44,6 +44,16 @@ listed below; the work targets correctness and maintainability.
   bar stayed light while the app rendered its dark scheme.
 - **Background start could crash.** `startForegroundService` from the background now catches
   `ForegroundServiceStartNotAllowedException` and degrades to a plain notification.
+- **Alarm never fired after the process was killed.** Phase-boundary alarms used a
+  `PendingIntent.getService` straight into `TimerService`; after process death the delivery is a
+  background service start, which Android 12+ blocks (`Background start not allowed`), so the
+  countdown froze and never reached the next phase or completion unless the app was reopened. The
+  alarm now targets the service via `PendingIntent.getForegroundService` - an exact alarm
+  (`setAlarmClock`) is an explicit background-start exemption - and `TimerService` promotes itself
+  immediately on the deadline intent (`mediaPlayback` when the boundary rings, a brief
+  `shortService` for a silent boundary). The cold-start restore was also ordered after the event
+  collector subscribes and before the state collector starts, so an overdue boundary can no longer
+  drop its alarm/notification event or have its snapshot cleared by an initial idle emission.
 
 ### Changed
 
